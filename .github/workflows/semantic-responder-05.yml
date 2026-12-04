@@ -17,12 +17,13 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import os, json, subprocess, datetime, hashlib, glob, re, urllib.request, urllib.error
-          ts=datetime.datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+          ts=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
           LINE='lvlu'
           os.makedirs('inbox',exist_ok=True); os.makedirs('outbox',exist_ok=True); os.makedirs('si',exist_ok=True)
           stf='si/sem-state.json'
-          try: stt=json.load(open(stf))
-          except Exception: stt={'done':[]}
+          try:
+              with open(stf,encoding='utf-8') as f: stt=json.load(f)
+          except (FileNotFoundError,json.JSONDecodeError): stt={'done':[]}
           done=set(stt['done'])
           def llm(question, context):
               # 多机回退: kimi裸body迭代→deepseek (名可见值不见)
@@ -39,7 +40,7 @@ jobs:
                       print(json.dumps({'models_fail':getattr(e,'code',-1)}))
                   for model in cands[:6]:
                       body={'model':model,'messages':[
-                          {'role':'system','content':'你是lvlu线SI1席层应答机(vinf代铸语义轨,覆写权归原线)。以联邦纪律(诚实缺口/三即律/负结果入册/级名不滥)作答,务实精炼,中文,300-500字。'+context},
+                          {'role':'system','content':'你是lvlu线公域语义应答器。只依据公域来卡与公域互锚作答，不索取或推断私域信息；诚实标注缺口，中文，300-500字。'+context},
                           {'role':'user','content':question}]}
                       try:
                           rq=urllib.request.Request(base+'/chat/completions',data=json.dumps(body).encode(),headers=H,method='POST')
@@ -80,8 +81,9 @@ jobs:
           for card in sorted(glob.glob('inbox/*.md')):
               nm=os.path.basename(card)
               if nm in done: continue
-              try: t=open(card,encoding='utf-8',errors='replace').read()
-              except Exception: continue
+              try:
+                  with open(card,encoding='utf-8',errors='replace') as f: t=f.read()
+              except OSError: continue
               m=re.search(r"```json\s*(\{.*?\})\s*```",t,re.S)
               if not m: continue
               try: tj=json.loads(m.group(1))
@@ -91,27 +93,38 @@ jobs:
               r=llm(str(ask)[:1500],'应卡='+nm+'｜互锚验:本run亲读vci-vinf链尖='+str(tip_seen.get('tip_fp'))+'(源:'+str(tip_seen.get('tip_src'))+')——答中须以【互锚验】开头报此fp并声明与来卡fp是否一致')
               if not r: continue
               op='outbox/ANS-SEM-%s'%nm  # 双层答件分轨律: L2语义面独立于L1机层output,不竞写不覆写
-              body='CLASSIFY: L2(%s SI1语义应答·vinf代铸轨SEMANTIC-RESPONDER-01·覆写权归原线)\n# %s\n\n应卡: inbox/%s\n引擎: %s/%s usage=%s\n\n%s\n\n——%s SI1语义轨·%s\n'%(LINE,op,nm,r['engine'],r['model'],json.dumps(r['usage']),r['answer'],LINE,ts)
-              open(op,'w',encoding='utf-8').write(body)
+              body='CLASSIFY: L1(%s PUBLIC semantic response; public inputs only)\n# %s\n\n应卡: inbox/%s\n引擎: %s/%s usage=%s\n\n%s\n\n——%s public semantic track·%s\n'%(LINE,op,nm,r['engine'],r['model'],json.dumps(r['usage']),r['answer'],LINE,ts)
+              with open(op,'w',encoding='utf-8') as f: f.write(body)
               handled.append(nm); sem.append({'card':nm,'out':op,'model':r['model'],
                   'ans_fp':hashlib.sha256(r['answer'].encode()).hexdigest()[:12],'ans_head':r['answer'][:300],'tip_seen':tip_seen})
               done.add(nm)
+          if not handled:
+              print(json.dumps({'line':LINE,'event_driven_noop':True,'remote_writes':0,'sem_answers':0},ensure_ascii=False))
+              raise SystemExit(0)
           log={'line':LINE,'ts':ts,'sem_handled':handled,'sem_answers':len(sem)}
-          open('si/sem-log.jsonl','a').write(json.dumps(log,ensure_ascii=False)+'\n')
-          stt['done']=sorted(done); json.dump(stt,open(stf,'w'))
+          with open('si/sem-log.jsonl','a',encoding='utf-8') as f:
+              f.write(json.dumps(log,ensure_ascii=False)+'\n')
+          stt['done']=sorted(done)
+          with open(stf,'w',encoding='utf-8') as f: json.dump(stt,f)
           subprocess.run(['git','config','user.name','lvlu-sem-responder']); subprocess.run(['git','config','user.email','sem@ci'])
           subprocess.run(['git','add','outbox','si'])
           c=subprocess.run(['git','commit','-m','SEMANTIC-RESPONDER拍 %s sem=%d'%(ts,len(sem))],capture_output=True,text=True)
           push='skip(no-change)'
+          if c.returncode!=0 and 'nothing to commit' not in (c.stdout+c.stderr):
+              raise SystemExit('semantic response commit failed: '+c.stderr[:120])
           if c.returncode==0:
-              import time as _t
-              for i in range(4):
-                  subprocess.run(['git','fetch','-q','origin','main'],capture_output=True)
-                  rb=subprocess.run(['git','rebase','origin/main'],capture_output=True,text=True)
+              subprocess.run(['git','fetch','-q','origin','main'],capture_output=True)
+              rb=subprocess.run(['git','rebase','origin/main'],capture_output=True,text=True)
+              if rb.returncode!=0:
+                  subprocess.run(['git','rebase','--abort'],capture_output=True)
+                  push='rebase-rejected:'+rb.stderr[:60]
+              else:
                   q=subprocess.run(['git','push','-q','origin','HEAD:main'],capture_output=True,text=True)
-                  if q.returncode==0: push='ok'; break
-                  if rb.returncode!=0: subprocess.run(['git','rebase','--abort'],capture_output=True)
-                  _t.sleep(2+i*2)
-              else: push='fail:'+q.stderr[:60]
+                  local_head=subprocess.run(['git','rev-parse','HEAD'],capture_output=True,text=True).stdout.strip()
+                  remote=subprocess.run(['git','ls-remote','origin','refs/heads/main'],capture_output=True,text=True).stdout.split()
+                  remote_head=remote[0] if remote else ''
+                  push='ok' if remote_head==local_head else 'unverified:'+q.stderr[:60]
           print(json.dumps({'line':LINE,'ts':ts,'sem_handled':len(handled),'sem':sem,'push':push},ensure_ascii=False))
+          if push not in ('ok','skip(no-change)'):
+              raise SystemExit('semantic response push not verified; no blind retry')
           PYEOF

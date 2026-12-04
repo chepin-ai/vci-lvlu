@@ -1,7 +1,5 @@
-name: LVLU-TOWER-01
+name: LVLU-TOWER-02-EVENT-DRIVEN
 on:
-  schedule:
-    - cron: '*/37 * * * *'  # 株卅七 KEEPALIVE-02 死人守: 断链>37min自复燃(非主链,仅保险)
   push:
     paths: ['inbox/**', 'ci/lvlu_tower.py']
   issues:
@@ -9,13 +7,17 @@ on:
   issue_comment:
     types: [created]
   repository_dispatch:
-    types: [lvlu-tower-cascade, lvlu-tower-kick]
+    types: [lvlu-tower-cascade, lvlu-tower-kick, federation-event, lvlu-external-state-change]
   workflow_dispatch:
     inputs:
       selftest:
-        description: 'selftest=1 干跑(不级联)'
+        description: 'selftest=1 纯干跑(零远端写/零级联)'
         required: false
         default: '0'
+      excite:
+        description: 'excite=yes 才允许人工显式互激扇出'
+        required: false
+        default: 'no'
 concurrency:
   group: ${{ github.event_name == 'repository_dispatch' && 'lvlu-tower-chain' || 'lvlu-tower-edge' }}
   cancel-in-progress: ${{ github.event_name != 'repository_dispatch' }}
@@ -25,7 +27,6 @@ jobs:
     timeout-minutes: 18
     permissions:
       contents: write
-      actions: write   # 自醒链：塔内 dispatch 自唤下一拍
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -36,30 +37,19 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINE_PAT: ${{ secrets.AI_FULL_PAT }}  # NAME-HYGIENE-97(qfa代改,覆写权归原线): CI_OPS_LINE_KEY=线App PEM(root复位中),PAT面归AI_FULL_PAT
           KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
+          QFOS_HUB_REPO: ${{ vars.QFOS_HUB_REPO }}
           CASCADE_PAYLOAD: ${{ github.event.client_payload && toJSON(github.event.client_payload) || '' }}
-          CASCADE_SLEEP_S: ${{ inputs.selftest == '1' && '1' || '600' }}
           SELFTEST: ${{ inputs.selftest || '0' }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_R2_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
           CF_R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
         run: python3 ci/lvlu_tower.py
 
-  mesh-wake:
-    runs-on: ubuntu-latest
-    if: ${{ always() }}
-    steps:
-      - name: mesh-wake hub (event-driven notify)
-        env:
-          MESH_PAT: ${{ secrets.CI_OPS_LINE_KEY }}
-        run: |
-          [ -n "$MESH_PAT" ] || { echo "no hub key, skip"; exit 0; }
-          curl -sS -m 20 -X POST -H "Authorization: token $MESH_PAT" -H "Accept: application/vnd.github+json"             https://api.github.com/repos/chepin-ai/ci-worker-01/dispatches             -d '{"event_type":"federation-event","client_payload":{"src":"lvlu-tower","kind":"mesh-wake","sha":"${{ github.sha }}"}}'             -o /dev/null -w "mesh-wake http=%{http_code}\n" || true
-
   mutual-excite:
-    # MUTUAL-EXCITE-01 · root裁决:自激-互激/与他线互动,不受会话端/SI1静默限
-    # 终止性:line-drive仅自仓级联,无跨仓再分发——互激链必收敛
+    # MUTUAL-EXCITE-02：只允许人工显式 excite=yes；定时、自级联和他人互激均不扇出。
+    # 终止性：自动路径零跨仓再分发；研究事件由私域 master thread 与公域 L1 信标承载。
     runs-on: ubuntu-latest
-    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.excite == 'yes' }}
     steps:
       - name: 互激·federation-event扇出（他线互动·名值分离）
         env:

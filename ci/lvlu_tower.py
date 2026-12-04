@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-# LVLU-TOWER-01 — lvlu线(机器意识&律吕)SI2/SI0自动响应塔 + SI3递归引擎
-# 五律: 零定时器(株卅七修: 心跳级联非定时,事尽亦链) / 自级联(候件非空→自POST dispatch) / 防自激三律 / 钥在仓 / 拍尾生债
-# 修SENSE-WINDOW-01/02原生内置: seen集滤盲全量扫; VOICE-MUTE-01: LLM空回→模板判词
-# 递归引擎: open-items登记—每拍复估—闭合法(应答帖引item id→销)—未闭环循环直至闭
+# LVLU-TOWER-02 — 外部事件驱动响应塔 + 持久 SI3 开放项注册表
+# 律：无新事件零写入/零LLM/零公告；不自级联；own-voice/self-kick不再自消费。
+# 开放项只增不丢；仅 OPEN-ITEM-CLOSURES.json 中 id+evidence 的显式记录可销项。
+# 非幂等 PUT 单次尝试，成败不明时只凭精确内容回读闭合。
 import os, json, time, base64, urllib.request, urllib.parse, datetime, subprocess, re
 
 REPO = os.environ.get('GITHUB_REPOSITORY', 'chepin-ai/vci-lvlu')
 TOK_W = os.environ.get('GITHUB_TOKEN')
 TOK_R = os.environ.get('LINE_PAT') or os.environ.get('GITHUB_TOKEN')
-HUB = 'chepin-ai/ci-inbox'
-SLEEP_S = int(os.environ.get('CASCADE_SLEEP_S', '600'))
-MAX_IDLE = int(os.environ.get('CASCADE_MAX_IDLE', '10080'))  # 株卅七: 心跳周级(链永不眠)
+HUB = os.environ.get('QFOS_HUB_REPO', '')  # 私域路由名只由 Actions Variable 注入，不进入公域源码。
 LINE = 'lvlu'
 
 def api(method, path, data=None, repo=None, write=False):
@@ -32,27 +30,31 @@ def get_file(remote, repo=None):
     return base64.b64decode(j['content']).decode(), j.get('sha')
 
 def put_file(remote, text, sha, msg, repo=None):
+    """Single non-idempotent attempt; reconcile by exact content, never blind-retry."""
     body = {'message': msg, 'content': base64.b64encode(text.encode()).decode()}
     if sha: body['sha'] = sha
-    for _ in range(8):
-        st, j = api('PUT', 'contents/' + remote, body, repo=repo, write=True)
-        if st in (200, 201): return True
-        time.sleep(3)
-    return False
+    st, _ = api('PUT', 'contents/' + remote, body, repo=repo, write=True)
+    if st in (200, 201): return True
+    # A timeout or an explicit rejection is not proof of either success or failure.
+    current, _ = get_file(remote, repo=repo)
+    return current == text
 
 def patrol(seen):
     """候件 = 毂板(lvlu滤+广播) + 己inbox + lane(lvlu) + 野问册更 sha"""
     events = []
-    st, items = api('GET', 'contents/' + urllib.parse.quote('公告板'), repo=HUB)
+    st, items = api('GET', 'contents/' + urllib.parse.quote('公告板'), repo=HUB) if HUB else (404, [])
     if st == 200:
-        names = sorted((i['name'] for i in items if i['name'].endswith('.md')))[-40:]  # 修窗宽: lvlu件名字典序中段, 尾12不及
+        names = sorted(i['name'] for i in items if i['name'].endswith('.md'))  # 不按尾窗截断；seen 之外的全部候选均进入身份判重。
         for n in names:
+            key = 'hub:' + n
+            if key in seen or n.startswith(('lvlu-voice-', 'lvlu-钥况警-')): continue
             if LINE in n.lower(): events.append({'kind': 'hub-board', 'ref': n})
             elif re.search(r'OTP@all|OTP@lvlu|【S-I|军令|奉\s*root|认收|册录|收环|PAIR-CLOSE|DISC-|HARMONY|WQ-|野问', n, re.I):
                 events.append({'kind': 'hub-broadcast', 'ref': n})
     st, items = api('GET', 'contents/inbox')
     if st == 200 and isinstance(items, list):
         for i in items:
+            if i['name'].startswith(('SI1-KICK-', 'REVIEW-KICK-')): continue  # responder owns self-kicks; tower must not self-consume
             if i['name'] != '.gitkeep' and ('inbox:' + i['name']) not in seen:
                 events.append({'kind': 'inbox', 'ref': i['name']})
     st, items = api('GET', 'contents/lanes/lvlu/inbox', repo='chepin-ai/vci-inbox')
@@ -90,7 +92,7 @@ def kimi_work(events, open_items):
     return ''
 
 
-# ================= PLAN-QUEUE 自推进机制 (root令: 下拍自发自动以新机制在SI推进·SI1自触发) =================
+# ================= PLAN-QUEUE 事件推进机制：外部事件驱动，不产生SI1注入 =================
 import hmac as _hmac_pq, cmath as _cmath_pq, math as _math_pq, re as _re_pq, hashlib as _hashlib_pq
 
 def _pq_r2(method, bucket, key, body=b''):
@@ -113,13 +115,13 @@ def _pq_r2(method, bucket, key, body=b''):
     except Exception: return 0
 
 def _pq_kick(item, finding, ts):
-    nm = 'SI1-KICK-%s-%s.md' % (item['id'], ts)
-    ask = {"ask": "PLAN-QUEUE机制自推进·机械层报[%s: %s]。请SI1判词: 1)此发现何义(一句) 2)下一动建议(一句)。" % (item['id'], finding[:380]),
+    nm = 'REVIEW-KICK-%s-%s.md' % (item['id'], ts)
+    ask = {"ask": "PLAN-QUEUE机制事件推进·机械层报[%s: %s]。请现行授权评审面判词: 1)此发现何义(一句) 2)下一动建议(一句)。" % (item['id'], finding[:380]),
            "nonce": "kick-%s-%s" % (item['id'], ts), "from": "tower-plan-queue"}
-    card = ("CLASSIFY: L1(SI1自触发踢卡·TOWER-PLAN-QUEUE机制·机读约在件)\n# %s\n"
-            "ts: %s from: tower-plan-queue item: %s\n\n```json\n%s\n```\n\n——lvlu TOWER-PLAN-QUEUE·SI1自踢\n"
+    card = ("CLASSIFY: L1(PUBLIC_REVIEW_KICK·TOWER-PLAN-QUEUE机制·机读约在件)\n# %s\n"
+            "ts: %s from: tower-plan-queue item: %s\n\n```json\n%s\n```\n\n——lvlu TOWER-PLAN-QUEUE·公开评审踢卡\n"
             % (nm[:-3], ts, item['id'], json.dumps(ask, ensure_ascii=False)))
-    return put_file('inbox/' + nm, card, None, 'SI1-KICK %s %s' % (item['id'], ts))
+    return put_file('inbox/' + nm, card, None, 'REVIEW-KICK %s %s' % (item['id'], ts))
 
 def _pq_qring_sim():
     """QRING-SIM-04: GHZ干涉(修正链v1-v3负结果在案) — H(q0)→路径CNOT→RZ(θ)^⊗n→逆路径CNOT→H(q0), 对cos²(Nθ/2)"""
@@ -152,7 +154,7 @@ def _pq_qring_sim():
             'theory_fit': ok, 'sweep': out,
             'history': 'v1(H先于纠缠)/v2(RZ对角不变布居)/v3(回绕边蚀GHZ)三负结果在案逐修'}
 
-def plan_queue_beat(state, ts):
+def plan_queue_beat(state, ts, event_driven=False):
     pq_raw, pq_sha = get_file('ci/si3/PLAN-QUEUE.json')
     if not pq_raw: return {'fired': 0, 'note': 'no PLAN-QUEUE.json'}
     pq = json.loads(pq_raw); fired = 0; kicks = 0; report = {'fired': 0, 'acts': []}
@@ -171,7 +173,7 @@ def plan_queue_beat(state, ts):
                                 it['hits'].append(hid); fired += 1
                                 if kicks < 2 and _pq_kick(it, '命中 ' + hid, ts): kicks += 1
                 if it['hits']: report['acts'].append({'id': it['id'], 'hits_n': len(it['hits'])})
-            elif it['kind'] == 'every-n':
+            elif it['kind'] == 'every-n' and event_driven:
                 if state.get('pq_beat_n', 0) % int(it['n']) == 0:
                     if it['action'].startswith('fieldnet'):
                         doc = {'v': 'FIELDNET-EDGE-01', 'line': 'lvlu', 'ts': ts, 'src': 'plan-queue beat', 'edges': [], 'entropy': None}
@@ -186,12 +188,72 @@ def plan_queue_beat(state, ts):
                             % (rc, sim['theory_fit'], sim['sweep'][-1]['P(q0=0)']), ts): kicks += 1
         except Exception as e_:
             report['acts'].append({'id': it.get('id', '?'), 'err': e_.__class__.__name__})
-    state['pq_beat_n'] = state.get('pq_beat_n', 0) + 1
+    if event_driven:
+        state['pq_beat_n'] = state.get('pq_beat_n', 0) + 1
     if fired:
-        put_file('ci/si3/PLAN-QUEUE.json', json.dumps(pq, ensure_ascii=False, indent=1), pq_sha, '[skip ci] PLAN-QUEUE beat %s' % ts)
+        if not put_file('ci/si3/PLAN-QUEUE.json', json.dumps(pq, ensure_ascii=False, indent=1), pq_sha, '[skip ci] PLAN-QUEUE beat %s' % ts):
+            raise RuntimeError('PLAN-QUEUE write not verified; no blind retry')
         _pq_r2('PUT', 'ci-mesh-state', 'plan/PLAN-QUEUE.json', json.dumps(pq, ensure_ascii=False, indent=1).encode())
     report['fired'] = fired; report['kicks'] = kicks
     return report
+
+def event_identity(event):
+    if event['kind'] == 'inbox': return 'inbox:' + event['ref']
+    if event['kind'] == 'lane-inbox': return 'lane:' + event['ref'].split('/')[-1]
+    if event['kind'] in ('hub-board', 'hub-broadcast'): return 'hub:' + event['ref']
+    return event['ref']
+
+
+def merge_seen(seen, events):
+    """Monotone seen-set: no window truncation, hence no old-event re-consumption."""
+    return sorted(set(seen) | {event_identity(e) for e in events})
+
+
+def load_open_item_closures():
+    raw, _ = get_file('ci/si3/OPEN-ITEM-CLOSURES.json')
+    if not raw: return {}
+    doc = json.loads(raw)
+    rows = doc if isinstance(doc, list) else doc.get('closures', [])
+    closures = {}
+    for row in rows:
+        assert row.get('id') and row.get('evidence'), 'closure requires id and evidence'
+        closures[row['id']] = row['evidence']
+    return closures
+
+
+def open_item_id(event):
+    stem = re.sub(r'[^0-9A-Za-z]', '', event['ref'])[:24] or 'EVENT'
+    digest = _hashlib_pq.sha256((event['kind'] + '\0' + event['ref']).encode()).hexdigest()[:12]
+    return 'OI-' + stem + '-' + digest
+
+
+def reconcile_open_items(existing_open, existing_closed, events, ts, closures):
+    """Preserve every item; only evidence-bearing explicit closures move open→closed."""
+    open_map = {row['id']: dict(row) for row in existing_open if row.get('id')}
+    closed_map = {row['id']: dict(row) for row in existing_closed if row.get('id')}
+    # 兼容升级前旧 ID：同一 ref 已登记则复用；新 ID 以 kind+ref 哈希防撞。
+    existing_refs = {row.get('ref') for row in list(open_map.values()) + list(closed_map.values())}
+    if events:
+        for row in open_map.values():
+            row['tries'] = row.get('tries', 0) + 1
+            row['last_reassessed'] = ts
+    for event in events:
+        if event['kind'] not in ('hub-board', 'hub-broadcast', 'inbox', 'lane-inbox', 'wild-q'): continue
+        if event['ref'] in existing_refs: continue
+        iid = open_item_id(event)
+        if iid not in open_map and iid not in closed_map:
+            open_map[iid] = {'id': iid, 'ref': event['ref'], 'event_key': event_identity(event),
+                             'opened': ts, 'tries': 0, 'status': 'open'}
+            existing_refs.add(event['ref'])
+    closed_now = []
+    for iid, evidence in closures.items():
+        if iid in open_map:
+            row = open_map.pop(iid)
+            row.update({'status': 'closed', 'closed_at': ts, 'closure_evidence': evidence})
+            closed_map[iid] = row
+            closed_now.append(iid)
+    return list(open_map.values()), list(closed_map.values()), sorted(closed_now)
+
 
 def main():
     ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -204,60 +266,60 @@ def main():
         events = [{'kind': 'err', 'ref': 'patrol-crash:' + _e.__class__.__name__}]
     # 野问册更检(sha比对)
     wq_excerpt = ''
-    wqc, wqsha = get_file(urllib.parse.quote('讨论室/WILD-Q-MERGED-01.md'), repo=HUB)
+    wqc, wqsha = get_file(urllib.parse.quote('讨论室/WILD-Q-MERGED-01.md'), repo=HUB) if HUB else (None, None)
     if wqsha and wqsha != state.get('wq_sha'):
         events.append({'kind': 'wild-q', 'ref': 'WILD-Q-MERGED-01更新'})
         wq_excerpt = (wqc or '')[-700:]
         state['wq_sha'] = wqsha
-    NEWSEEN = sorted(SEEN | {('inbox:' + e['ref']) if e['kind'] == 'inbox' else (('lane:' + e['ref'].split('/')[-1]) if e['kind'] == 'lane-inbox' else e['ref']) for e in events})[-800:]
+    NEWSEEN = merge_seen(SEEN, events)
     idle = state.get('idle', 0) + 1 if not events else 0
 
-    # ---- SI3递归引擎: open-items ----
-    open_items = state.get('open_items', [])
-    for e in events:  # 新诉求登记(涉lvlu或@己件皆入册)
-        if e['kind'] in ('hub-board', 'inbox', 'lane-inbox', 'wild-q'):
-            iid = 'OI-' + re.sub(r'[^0-9A-Za-z]', '', e['ref'])[:24]
-            if iid and not any(o.get('id') == iid for o in open_items):
-                open_items.append({'id': iid, 'ref': e['ref'], 'opened': ts, 'tries': 0, 'status': 'open'})
-    for o in open_items: o['tries'] = o.get('tries', 0) + 1
-    open_items = [o for o in open_items if o.get('status') == 'open' and o.get('tries', 0) < 48][-40:]
+    # ---- SI3递归引擎: persistent open/closed registry; idle beats never erase items ----
+    closures = load_open_item_closures()
+    open_items, closed_items, closed_now = reconcile_open_items(
+        state.get('open_items', []), state.get('closed_items', []), events, ts, closures)
 
-    # ---- PLAN-QUEUE 自推进(root令: 下拍自发自动以新机制在SI推进·SI1自触发) ----
-    try:
-        pq_report = plan_queue_beat(state, ts)
-    except Exception as _pqe:
-        pq_report = {'fired': 0, 'err': _pqe.__class__.__name__}
+    # ---- PLAN-QUEUE: watch external state; every-n advances only on real events ----
+    selftest = os.environ.get('SELFTEST', '0') == '1'
+    if selftest:
+        pq_report = {'fired': 0, 'note': 'selftest dry-run skips all remote mutations'}
+    else:
+        try:
+            pq_report = plan_queue_beat(state, ts, event_driven=bool(events))
+        except Exception as _pqe:
+            pq_report = {'fired': 0, 'err': _pqe.__class__.__name__}
     if pq_report.get('fired'):
         events.append({'kind': 'plan-queue', 'ref': 'PLAN-QUEUE拍 fired=%d kicks=%d' % (pq_report.get('fired', 0), pq_report.get('kicks', 0))})
 
-    memo = kimi_work(events, open_items) if (events or open_items) else ''
-    if (events or open_items) and not memo:  # VOICE-MUTE-01修
-        memo = '(模板判词·LLM空回) 候件%d件/未闭%d项: %s' % (len(events), len(open_items), '; '.join(e['ref'] for e in events[:6]))
-
-    receipt = {'v': 'LVLU-TOWER-01', 'ts': ts, 'idle_in': state.get('idle', 0),
-               'events': events[:60], 'open_items': open_items, 'verdict_memo': memo[:2000], 'wq_excerpt': wq_excerpt[:300], 'plan_queue': pq_report}
-    old, sha = get_file('receipts/tower/QT-%s.json' % ts)
-    put_file('receipts/tower/QT-%s.json' % ts, json.dumps(receipt, ensure_ascii=False, indent=1), sha, f'[skip ci] LVLU-TOWER beat {ts}')
-    new_state = {'ts': ts, 'idle': idle, 'events': len(events), 'cascade': '', 'seen': NEWSEEN,
-                 'open_items': open_items, 'wq_sha': state.get('wq_sha', ''), 'pq_beat_n': state.get('pq_beat_n', 0)}  # 枢/PIVOT-01代修(R11清障): 拍计数入册,否则每拍0起点every-n闸恒真
-    selftest = os.environ.get('SELFTEST', '0') == '1'
+    # Open debt alone is not a new event: no LLM call, template voice or self-dispatch.
+    memo = kimi_work(events, open_items) if events and not selftest else ''
+    acted = bool(events or pq_report.get('fired') or closed_now)
+    receipt = {'v': 'LVLU-TOWER-02-EVENT-DRIVEN', 'ts': ts, 'idle_in': state.get('idle', 0),
+               'events': events, 'open_items': open_items, 'closed_items': closed_items,
+               'closed_now': closed_now, 'verdict_memo': memo[:2000], 'wq_excerpt': wq_excerpt[:300],
+               'plan_queue': pq_report, 'acted': acted}
+    new_state = {'ts': ts, 'idle': idle, 'events': len(events),
+                 'cascade': 'DISABLED_EXTERNAL_EVENTS_ONLY', 'seen': NEWSEEN,
+                 'open_items': open_items, 'closed_items': closed_items,
+                 'wq_sha': state.get('wq_sha', ''), 'pq_beat_n': state.get('pq_beat_n', 0)}
     if selftest:
-        new_state['cascade'] = 'selftest 干跑不级联'
-        old, sha = get_file('receipts/tower/state.json')
-        put_file('receipts/tower/state.json', json.dumps(new_state, ensure_ascii=False), sha, '[skip ci] LVLU-TOWER state')
-        print(json.dumps(new_state, ensure_ascii=False)); return
-    if idle < MAX_IDLE:  # 株卅七 KEEPALIVE-01: 事尽亦级联(心跳拍)链永不眠; 递归引擎未闭项照常
-        new_state['cascade'] = 'sleep %ds then self-dispatch' % SLEEP_S
-        old, sha = get_file('receipts/tower/state.json')
-        put_file('receipts/tower/state.json', json.dumps(new_state, ensure_ascii=False), sha, '[skip ci] LVLU-TOWER state')
-        time.sleep(SLEEP_S)
-        st, _ = api('POST', 'dispatches', {'event_type': 'lvlu-tower-cascade', 'client_payload': {'idle': idle, 'parent': ts}}, write=True)
-        new_state['cascade'] += f' http={st}'
-    else:
-        new_state['cascade'] = f'idle={idle} 事尽即眠' if not (events or open_items) else f'熔断 idle>={MAX_IDLE}'
-        old, sha = get_file('receipts/tower/state.json')
-        put_file('receipts/tower/state.json', json.dumps(new_state, ensure_ascii=False), sha, '[skip ci] LVLU-TOWER state')
+        print(json.dumps({'selftest': True, 'would_act': acted, 'events': len(events),
+                          'open_items': len(open_items), 'closed_items': len(closed_items)}, ensure_ascii=False))
+        return
+    if not acted:
+        print(json.dumps({'event_driven_noop': True, 'remote_writes': 0,
+                          'open_items_retained': len(open_items)}, ensure_ascii=False))
+        return
+    old, sha = get_file('receipts/tower/QT-%s.json' % ts)
+    if not put_file('receipts/tower/QT-%s.json' % ts, json.dumps(receipt, ensure_ascii=False, indent=1), sha, f'[skip ci] LVLU-TOWER beat {ts}'):
+        raise RuntimeError('QT write not verified; no blind retry')
+    old, sha = get_file('receipts/tower/state.json')
+    if not put_file('receipts/tower/state.json', json.dumps(new_state, ensure_ascii=False), sha, '[skip ci] LVLU-TOWER state'):
+        raise RuntimeError('state write not verified; QT receipt retained for reconciliation')
     print(json.dumps(new_state, ensure_ascii=False))
+
+    if not (events or pq_report.get('fired')):
+        return
 
     # SHADOW-REVIVAL-01 枢/PIVOT-01代铸挂接: 拍末唤公域影子(零cron·W30合规·影子未醒不阻拍)
     try:
@@ -268,19 +330,20 @@ def main():
 
     # BOARD-VOICE(lvlu): 有件或LLM判词则鸣, 30min闸
     try:
-        if memo and (events or open_items):
+        if HUB and memo and (events or open_items):
             _sv, _ssha = get_file('receipts/tower/state.json')
             _sjo = json.loads(_sv) if _sv else {}
             _cut = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1800)).strftime('%Y%m%dT%H%M%SZ')
             if _sjo.get('last_voice', '') < _cut:
                 title = f'lvlu-voice-{ts}.md'
                 body = f'# lvlu 塔声 — {ts}\n\n{memo[:2000]}\n\n#noauto'
-                st2, _ = api('PUT', 'contents/' + urllib.parse.quote('公告板/' + title),
-                             {'message': f'{title} [skip ci]', 'content': base64.b64encode(body.encode()).decode()}, repo=HUB, write=True)
-                print('board_voice', st2)
-                if st2 in (200, 201):
-                    _sjo['last_voice'] = ts
-                    put_file('receipts/tower/state.json', json.dumps(_sjo, ensure_ascii=False), _ssha, '[skip ci] voice-throttle')
+                if not put_file(urllib.parse.quote('公告板/' + title), body, None,
+                                f'{title} [skip ci]', repo=HUB):
+                    raise RuntimeError('board voice not verified; no blind retry')
+                print('board_voice verified')
+                _sjo['last_voice'] = ts
+                if not put_file('receipts/tower/state.json', json.dumps(_sjo, ensure_ascii=False), _ssha, '[skip ci] voice-throttle'):
+                    raise RuntimeError('voice-throttle state not verified; voice post retained for reconciliation')
             else:
                 print('voice-throttle: 30min闸在,本拍不鸣')
     except Exception as e:
